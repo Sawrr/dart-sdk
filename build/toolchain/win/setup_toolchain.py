@@ -22,7 +22,8 @@ sys.path.append(os.path.join(os.path.dirname(__file__), os.pardir, os.pardir))
 import gn_helpers
 
 SCRIPT_DIR = os.path.dirname(__file__)
-SDK_VERSION = '10.0.28000.0'
+#SDK_VERSION = '10.0.28000.0'
+SDK_VERSION = '10.0.26100.0'
 
 
 def _ExtractImportantEnvironment(output_of_set):

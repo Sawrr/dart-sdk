@@ -215,7 +215,8 @@ def GetVisualStudioVersion():
       available_versions.append(version)
       break
     # Detecting VS under possible paths.
-    if version >= '2022':
+    #if version >= '2022':
+    if False:
       program_files_path_variable = '%ProgramFiles%'
     else:
       program_files_path_variable = '%ProgramFiles(x86)%'
@@ -246,7 +247,8 @@ def DetectVisualStudioPath():
   # the registry. For details see:
   # https://blogs.msdn.microsoft.com/heaths/2016/09/15/changes-to-visual-studio-15-setup/
   # For now we use a hardcoded default with an environment variable override.
-  if version_as_year >= '2022':
+  #if version_as_year >= '2022':
+  if False:
     program_files_path_variable = '%ProgramFiles%'
   else:
     program_files_path_variable = '%ProgramFiles(x86)%'
@@ -473,6 +475,7 @@ def _CopyDebugger(target_dir, target_cpu):
   # the name of the file and the second indicates if it's optional.
   debug_files = [('dbghelp.dll', False), ('dbgcore.dll', True)]
   for debug_file, is_optional in debug_files:
+    print(win_sdk_dir)
     full_path = os.path.join(win_sdk_dir, 'Debuggers', target_cpu, debug_file)
     if not os.path.exists(full_path):
       if is_optional:
