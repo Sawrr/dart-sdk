@@ -1,3 +1,13 @@
+# Sawr's instructions
+
+0. Make sure Windows Developer Mode is on to avoid cipd symlink issues
+1. Open Developer Command Prompt for VS 2022 and cd into repo
+2. gclient sync
+3. python3 .\tools\build.py --mode release create_sdk
+
+---
+
+
 # Dart
 
 ## An approachable, portable, and productive language for high-quality apps on any platform
