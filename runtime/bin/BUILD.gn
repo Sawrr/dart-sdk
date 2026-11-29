@@ -1025,6 +1025,7 @@ dart_executable("dartaotruntimelib") {
     "loader.cc",
     "loader.h",
     "aotlib.cc",
+    "aotlib.h",
     "main_options.cc",
     "main_options.h",
     "snapshot_empty.cc",

@@ -8,6 +8,7 @@
 #include <string.h>
 
 #include "bin/builtin.h"
+#include "bin/aotlib.h"
 #include "bin/dartutils.h"
 #include "bin/error_exit.h"
 #include "bin/file.h"
@@ -511,7 +512,7 @@ static bool CheckForInvalidPath(const char* path) {
   return true;
 }
 
-void main(int argc, char** argv) {
+void RunCommandLine(int argc, char** argv) {
   char* script_name = nullptr;
   CStringUniquePtr asset_resolution_base = CStringUniquePtr();
   char* package_config_override = nullptr;
@@ -743,7 +744,13 @@ void main(int argc, char** argv) {
 }  // namespace bin
 }  // namespace dart
 
-int main(int argc, char** argv) {
-  dart::bin::main(argc, argv);
-  UNREACHABLE();
+DART_EXPORT int DartAotRuntimeRun(const char* snapshot_path) {
+  if (snapshot_path == nullptr || snapshot_path[0] == '\0') {
+    dart::Syslog::PrintErr("A non-empty AOT snapshot path is required\n");
+    return dart::bin::kErrorExitCode;
+  }
+  char runtime_name[] = "dartaotruntimelib";
+  char* argv[] = {runtime_name, dart::Utils::StrDup(snapshot_path)};
+  dart::bin::RunCommandLine(2, argv);
+  return 0;
 }
