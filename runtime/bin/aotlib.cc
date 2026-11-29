@@ -52,6 +52,7 @@ static std::atomic<intptr_t> pending_messages{0};
 static std::mutex runtime_api_mutex;
 static AppSnapshot* active_app_snapshot = nullptr;
 static CStringUniquePtr active_asset_resolution_base;
+static uint8_t* update_result_data = nullptr;
 static bool vm_initialized = false;
 static bool run_attempted = false;
 static bool runtime_shutdown = false;
@@ -535,6 +536,11 @@ static void ClearSnapshotState() {
   app_snapshot_text = nullptr;
 }
 
+static void ClearUpdateResult() {
+  free(update_result_data);
+  update_result_data = nullptr;
+}
+
 static int ShutdownRuntime() {
   if (main_isolate != nullptr) {
     Dart_EnterIsolate(main_isolate);
@@ -568,6 +574,7 @@ static int ShutdownRuntime() {
   dart::embedder::Cleanup();
   Options::Cleanup();
   ClearSnapshotState();
+  ClearUpdateResult();
   runtime_shutdown = true;
   return exit_code;
 }
@@ -706,7 +713,23 @@ static int PumpMessages() {
   return exit_code;
 }
 
-static int InvokeUpdate(const uint8_t* bytes, intptr_t length) {
+static int InvokeUpdate(const uint8_t* bytes,
+                        intptr_t length,
+                        const uint8_t** output_bytes,
+                        intptr_t* output_length) {
+  ClearUpdateResult();
+
+  if (output_bytes != nullptr) {
+    *output_bytes = nullptr;
+  }
+  if (output_length != nullptr) {
+    *output_length = 0;
+  }
+  if (output_bytes == nullptr || output_length == nullptr) {
+    Syslog::PrintErr("An output pointer passed to 'update' is null\n");
+    return kErrorExitCode;
+  }
+
   if (!vm_initialized || main_isolate == nullptr) {
     Syslog::PrintErr("The AOT runtime has not started\n");
     return kErrorExitCode;
@@ -748,9 +771,55 @@ static int InvokeUpdate(const uint8_t* bytes, intptr_t length) {
                          Dart_GetError(result));
         exit_code =
             Dart_IsApiError(result) ? kApiErrorExitCode : kErrorExitCode;
-      } else if (!Dart_IsNull(result)) {
-        Syslog::PrintErr("Dart function 'update' must return void\n");
+      } else if (Dart_GetTypeOfTypedData(result) != Dart_TypedData_kUint8) {
+        Syslog::PrintErr("Dart function 'update' must return a Uint8List\n");
         exit_code = kErrorExitCode;
+      } else {
+        Dart_TypedData_Type result_type;
+        void* result_bytes = nullptr;
+        intptr_t result_length = 0;
+        Dart_Handle acquire_result = Dart_TypedDataAcquireData(
+            result, &result_type, &result_bytes, &result_length);
+        if (Dart_IsError(acquire_result)) {
+          Syslog::PrintErr(
+              "Failed to access the Uint8List returned by "
+              "'update': %s\n",
+              Dart_GetError(acquire_result));
+          exit_code = Dart_IsApiError(acquire_result) ? kApiErrorExitCode
+                                                      : kErrorExitCode;
+        } else {
+          uint8_t* copied_bytes = nullptr;
+          if (result_type == Dart_TypedData_kUint8 && result_length > 0) {
+            copied_bytes = static_cast<uint8_t*>(malloc(result_length));
+            if (copied_bytes == nullptr) {
+              Syslog::PrintErr("Failed to allocate output buffer for "
+                               "'update'\n");
+              exit_code = kErrorExitCode;
+            } else {
+              memcpy(copied_bytes, result_bytes, result_length);
+            }
+          }
+          if (result_type != Dart_TypedData_kUint8) {
+            Syslog::PrintErr(
+                "Dart function 'update' must return a Uint8List\n");
+            exit_code = kErrorExitCode;
+          }
+          Dart_Handle release_result = Dart_TypedDataReleaseData(result);
+          if (Dart_IsError(release_result)) {
+            free(copied_bytes);
+            Syslog::PrintErr("Failed to release the Uint8List returned by "
+                             "'update': %s\n",
+                             Dart_GetError(release_result));
+            exit_code = Dart_IsApiError(release_result) ? kApiErrorExitCode
+                                                        : kErrorExitCode;
+          } else if (exit_code == 0) {
+            update_result_data = copied_bytes;
+            *output_bytes = update_result_data;
+            *output_length = result_length;
+          } else {
+            free(copied_bytes);
+          }
+        }
       }
     }
   }
@@ -773,9 +842,12 @@ DART_EXPORT int DartAotRuntimePumpMessages(void) {
   return dart::bin::PumpMessages();
 }
 
-DART_EXPORT int DartAotRuntimeUpdate(const uint8_t* bytes, intptr_t length) {
+DART_EXPORT int DartAotRuntimeUpdate(const uint8_t* bytes,
+                                     intptr_t length,
+                                     const uint8_t** output_bytes,
+                                     intptr_t* output_length) {
   std::lock_guard<std::mutex> lock(dart::bin::runtime_api_mutex);
-  return dart::bin::InvokeUpdate(bytes, length);
+  return dart::bin::InvokeUpdate(bytes, length, output_bytes, output_length);
 }
 
 DART_EXPORT int DartAotRuntimeShutdown(void) {
