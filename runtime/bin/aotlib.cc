@@ -706,6 +706,60 @@ static int PumpMessages() {
   return exit_code;
 }
 
+static int InvokeUpdate(const uint8_t* bytes, intptr_t length) {
+  if (!vm_initialized || main_isolate == nullptr) {
+    Syslog::PrintErr("The AOT runtime has not started\n");
+    return kErrorExitCode;
+  }
+  if (length < 0 || (bytes == nullptr && length > 0)) {
+    Syslog::PrintErr("Invalid byte array passed to 'update'\n");
+    return kErrorExitCode;
+  }
+
+  Dart_EnterIsolate(main_isolate);
+  Dart_EnterScope();
+
+  Dart_Handle root_library = Dart_RootLibrary();
+  int exit_code = 0;
+  if (Dart_IsError(root_library)) {
+    Syslog::PrintErr("Unable to find the snapshot root library: %s\n",
+                     Dart_GetError(root_library));
+    exit_code =
+        Dart_IsApiError(root_library) ? kApiErrorExitCode : kErrorExitCode;
+  } else if (Dart_IsNull(root_library)) {
+    Syslog::PrintErr("Unable to find the snapshot root library\n");
+    exit_code = kErrorExitCode;
+  } else {
+    const uint8_t empty_bytes = 0;
+    const void* input_bytes = bytes == nullptr ? &empty_bytes : bytes;
+    Dart_Handle dart_bytes = DartUtils::MakeUint8Array(input_bytes, length);
+    if (Dart_IsError(dart_bytes)) {
+      Syslog::PrintErr("Failed to create Uint8List for 'update': %s\n",
+                       Dart_GetError(dart_bytes));
+      exit_code =
+          Dart_IsApiError(dart_bytes) ? kApiErrorExitCode : kErrorExitCode;
+    } else {
+      Dart_Handle arguments[] = {dart_bytes};
+      Dart_Handle result =
+          Dart_Invoke(root_library, Dart_NewStringFromCString("update"), 1,
+                      arguments);
+      if (Dart_IsError(result)) {
+        Syslog::PrintErr("Failed to invoke 'update': %s\n",
+                         Dart_GetError(result));
+        exit_code =
+            Dart_IsApiError(result) ? kApiErrorExitCode : kErrorExitCode;
+      } else if (!Dart_IsNull(result)) {
+        Syslog::PrintErr("Dart function 'update' must return void\n");
+        exit_code = kErrorExitCode;
+      }
+    }
+  }
+
+  Dart_ExitScope();
+  Dart_ExitIsolate();
+  return exit_code;
+}
+
 }  // namespace bin
 }  // namespace dart
 
@@ -717,6 +771,11 @@ DART_EXPORT int DartAotRuntimeRun(const char* snapshot_path) {
 DART_EXPORT int DartAotRuntimePumpMessages(void) {
   std::lock_guard<std::mutex> lock(dart::bin::runtime_api_mutex);
   return dart::bin::PumpMessages();
+}
+
+DART_EXPORT int DartAotRuntimeUpdate(const uint8_t* bytes, intptr_t length) {
+  std::lock_guard<std::mutex> lock(dart::bin::runtime_api_mutex);
+  return dart::bin::InvokeUpdate(bytes, length);
 }
 
 DART_EXPORT int DartAotRuntimeShutdown(void) {
