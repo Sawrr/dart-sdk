@@ -2,8 +2,6 @@
 // for details. All rights reserved. Use of this source code is governed by a
 // BSD-style license that can be found in the LICENSE file.
 
-#include "bin/main_impl.h"
-
 #include <stdlib.h>
 #include <string.h>
 
@@ -43,7 +41,6 @@ const uint8_t* core_snapshot_data = kDartCoreSnapshotData;
 const uint8_t* core_snapshot_text =
     reinterpret_cast<const uint8_t*>(kDartCoreSnapshotText);
 
-static bool vm_run_app_snapshot = false;
 static const uint8_t* app_snapshot_data = nullptr;
 static const uint8_t* app_snapshot_text = nullptr;
 static Dart_Isolate main_isolate = nullptr;
@@ -94,7 +91,7 @@ static Dart_Handle SetupCoreLibraries(Dart_Isolate isolate,
                                 ? nullptr
                                 : DartUtils::NewString(Options::namespc()),
           .script_uri = script_uri,
-          .disable_exit = Options::exit_disabled(),
+          .disable_exit = true,
       });
   if (Dart_IsError(result)) return result;
 
@@ -383,31 +380,9 @@ static void DeleteIsolateGroupData(void* callback_data) {
   delete isolate_group_data;
 }
 
-#define CHECK_RESULT(result)                                                   \
-  if (Dart_IsError(result)) {                                                  \
-    const int exit_code = Dart_IsCompilationError(result)                      \
-                              ? kCompilationErrorExitCode                      \
-                              : kErrorExitCode;                                \
-    ErrorExit(exit_code, "%s\n", Dart_GetError(result));                       \
-  }
-
-void RunMainIsolate(const char* script_name,
-                    const char* asset_resolution_base,
-                    const char* package_config_override,
-                    CommandLineOptions* dart_options) {
-  if (script_name != nullptr) {
-    const char* base_name = strrchr(script_name, '/');
-    if (base_name == nullptr) {
-      base_name = script_name;
-    } else {
-      base_name++;  // Skip '/'.
-    }
-    const intptr_t kMaxNameLength = 64;
-    char name[kMaxNameLength];
-    Utils::SNPrint(name, kMaxNameLength, "dart:%s", base_name);
-    Platform::SetProcessName(name);
-  }
-
+int RunMainIsolate(const char* script_name,
+                   const char* asset_resolution_base,
+                   CommandLineOptions* dart_options) {
   // Call CreateIsolateGroupAndSetup which creates an isolate and loads up
   // the specified application script.
   char* error = nullptr;
@@ -430,72 +405,73 @@ void RunMainIsolate(const char* script_name,
 
   Dart_Isolate isolate = CreateIsolateGroupAndSetupHelper(
       /* is_main_isolate */ true, script_name, asset_resolution_base, "main",
-      Options::packages_file() == nullptr ? package_config_override
-                                          : Options::packages_file(),
-      &flags, &error, &exit_code);
+      nullptr, &flags, &error, &exit_code);
 
   if (isolate == nullptr) {
-    Syslog::PrintErr("%s\n", error);
+    Syslog::PrintErr("%s\n", error == nullptr ? "Isolate creation failed"
+                                              : error);
     free(error);
-    error = nullptr;
-    Process::TerminateExitCodeHandler();
-    error = Dart_Cleanup();
-    if (error != nullptr) {
-      Syslog::PrintErr("VM cleanup failed: %s\n", error);
-      free(error);
-    }
-    dart::embedder::Cleanup();
-    Platform::Exit((exit_code != 0) ? exit_code : kErrorExitCode);
+    return (exit_code != 0) ? exit_code : kErrorExitCode;
   }
   main_isolate = isolate;
   Dart_EnterIsolate(isolate);
   ASSERT(isolate == Dart_CurrentIsolate());
   ASSERT(isolate != nullptr);
-  Dart_Handle result;
-
   Dart_EnterScope();
 
-  // Lookup the library of the root script.
-  Dart_Handle root_lib = Dart_RootLibrary();
+  auto run_isolate = [&]() -> int {
+    Dart_Handle root_lib = Dart_RootLibrary();
+    if (Dart_IsNull(root_lib)) {
+      Syslog::PrintErr("Unable to find root library for '%s'\n", script_name);
+      return kErrorExitCode;
+    }
 
-  if (Dart_IsNull(root_lib)) {
-    ErrorExit(kErrorExitCode, "Unable to find root library for '%s'\n",
-              script_name);
-  }
+    Dart_Handle main_closure =
+        Dart_GetField(root_lib, Dart_NewStringFromCString("main"));
+    if (Dart_IsError(main_closure)) {
+      Syslog::PrintErr("%s\n", Dart_GetError(main_closure));
+      return Dart_IsCompilationError(main_closure)
+                 ? kCompilationErrorExitCode
+                 : kErrorExitCode;
+    }
+    if (!Dart_IsClosure(main_closure)) {
+      Syslog::PrintErr("Unable to find 'main' in root library '%s'\n",
+                       script_name);
+      return kErrorExitCode;
+    }
 
-  // Create a closure for the main entry point which is in the exported
-  // namespace of the root library or invoke a getter of the same name
-  // in the exported namespace and return the resulting closure.
-  Dart_Handle main_closure =
-      Dart_GetField(root_lib, Dart_NewStringFromCString("main"));
-  CHECK_RESULT(main_closure);
-  if (!Dart_IsClosure(main_closure)) {
-    ErrorExit(kErrorExitCode, "Unable to find 'main' in root library '%s'\n",
-              script_name);
-  }
+    const intptr_t kNumIsolateArgs = 2;
+    Dart_Handle isolate_args[kNumIsolateArgs];
+    isolate_args[0] = main_closure;
+    isolate_args[1] = dart_options->CreateRuntimeOptions();
 
-  // Call _startIsolate in the isolate library to enable dispatching the
-  // initial startup message.
-  const intptr_t kNumIsolateArgs = 2;
-  Dart_Handle isolate_args[kNumIsolateArgs];
-  isolate_args[0] = main_closure;                          // entryPoint
-  isolate_args[1] = dart_options->CreateRuntimeOptions();  // args
+    Dart_Handle isolate_lib =
+        Dart_LookupLibrary(Dart_NewStringFromCString("dart:isolate"));
+    Dart_Handle result =
+        Dart_Invoke(isolate_lib, Dart_NewStringFromCString("_startMainIsolate"),
+                    kNumIsolateArgs, isolate_args);
+    if (Dart_IsError(result)) {
+      Syslog::PrintErr("%s\n", Dart_GetError(result));
+      return Dart_IsCompilationError(result) ? kCompilationErrorExitCode
+                                              : kErrorExitCode;
+    }
 
-  Dart_Handle isolate_lib =
-      Dart_LookupLibrary(Dart_NewStringFromCString("dart:isolate"));
-  result =
-      Dart_Invoke(isolate_lib, Dart_NewStringFromCString("_startMainIsolate"),
-                  kNumIsolateArgs, isolate_args);
-  CHECK_RESULT(result);
-
-  // Keep handling messages until the last active receive port is closed.
-  result = Dart_RunLoop();
-  CHECK_RESULT(result);
+    result = Dart_RunLoop();
+    if (Dart_IsError(result)) {
+      Syslog::PrintErr("%s\n", Dart_GetError(result));
+      return Dart_IsCompilationError(result) ? kCompilationErrorExitCode
+                                              : kErrorExitCode;
+    }
+    return 0;
+  };
+  exit_code = run_isolate();
 
   Dart_ExitScope();
 
   // Shutdown the isolate.
   Dart_ShutdownIsolate();
+  main_isolate = nullptr;
+  return exit_code;
 }
 
 #undef CHECK_RESULT
@@ -512,164 +488,63 @@ static bool CheckForInvalidPath(const char* path) {
   return true;
 }
 
-void RunCommandLine(int argc, char** argv) {
-  char* script_name = nullptr;
-  CStringUniquePtr asset_resolution_base = CStringUniquePtr();
-  char* package_config_override = nullptr;
-  const int EXTRA_VM_ARGUMENTS = 10;
-  CommandLineOptions vm_options(argc + EXTRA_VM_ARGUMENTS);
-  CommandLineOptions dart_options(argc + EXTRA_VM_ARGUMENTS);
-  bool print_flags_seen = false;
+int RunSnapshot(const char* snapshot_path) {
+  if (snapshot_path == nullptr || snapshot_path[0] == '\0') {
+    Syslog::PrintErr("A non-empty AOT snapshot path is required\n");
+    return kErrorExitCode;
+  }
+  if (!CheckForInvalidPath(snapshot_path)) {
+    return kErrorExitCode;
+  }
 
-  // On Windows, the argv strings are code page encoded and not
-  // utf8. We need to convert them to utf8.
-  bool argv_converted = ShellUtils::GetUtf8Argv(argc, argv);
+  const char* script_name = snapshot_path;
+  CStringUniquePtr asset_resolution_base;
+  AppSnapshot* app_snapshot = nullptr;
+  Loader::InitOnce();
+  app_snapshot = Snapshot::TryReadAppSnapshot(
+      snapshot_path, /*force_load_from_memory=*/false);
+  if (app_snapshot == nullptr || !app_snapshot->IsAOT()) {
+    Syslog::PrintErr("'%s' is not a valid AOT snapshot\n", snapshot_path);
+    delete app_snapshot;
+    return kErrorExitCode;
+  }
+  app_snapshot->SetBuffers(&app_snapshot_data, &app_snapshot_text);
 
-  // When running from the command line we assume that we are optimizing for
-  // throughput, and therefore use a larger new gen semi space size and a faster
-  // new gen growth factor unless others have been specified.
+  char* error = nullptr;
+  asset_resolution_base = FindAssetResolutionBase(snapshot_path, &error);
+  if (error != nullptr) {
+    Syslog::PrintErr("%s", error);
+    free(error);
+    delete app_snapshot;
+    return kErrorExitCode;
+  }
+
+  CommandLineOptions vm_options(3);
   if (kWordSize <= 4) {
     vm_options.AddArgument("--new_gen_semi_max_size=16");
   } else {
     vm_options.AddArgument("--new_gen_semi_max_size=32");
   }
   vm_options.AddArgument("--new_gen_growth_factor=4");
-
-  auto parse_arguments =
-      [&](int argc, char** argv, CommandLineOptions* vm_options,
-          CommandLineOptions* dart_options, bool parsing_dart_vm_options) {
-        bool success = Options::ParseArguments(
-            argc, argv, vm_run_app_snapshot, parsing_dart_vm_options,
-            vm_options, &script_name, dart_options, &print_flags_seen);
-        if (!success) {
-          if (Options::help_option()) {
-            Options::PrintUsage();
-            Platform::Exit(0);
-          } else if (Options::version_option()) {
-            Options::PrintVersion();
-            Platform::Exit(0);
-          } else if (print_flags_seen) {
-            // Will set the VM flags, print them out and then we exit as no
-            // script was specified on the command line.
-            char* error =
-                Dart_SetVMFlags(vm_options->count(), vm_options->arguments());
-            if (error != nullptr) {
-              Syslog::PrintErr("Setting VM flags failed: %s\n", error);
-              free(error);
-              Platform::Exit(kErrorExitCode);
-            }
-            Platform::Exit(0);
-          } else {
-            Options::PrintUsage();
-            Platform::Exit(kErrorExitCode);
-          }
-        }
-      };
-
-  AppSnapshot* app_snapshot = nullptr;
-  // If the executable binary contains the runtime together with an appended
-  // snapshot, load and run that.
-  // Any arguments passed to such an executable are meant for the actual
-  // application so skip all Dart VM flag parsing.
-
-  const size_t kPathBufSize = PATH_MAX + 1;
-  char executable_path[kPathBufSize];
-  if (Platform::ResolveExecutablePathInto(executable_path, kPathBufSize) > 0) {
-    auto prepare_app_snapshot = [&]() {
-      char* error = nullptr;
-      asset_resolution_base = ResolveSymlinks(executable_path, &error);
-      if (error != nullptr) {
-        Syslog::PrintErr("%s", error);
-        free(error);
-        delete app_snapshot;
-        Platform::Exit(kErrorExitCode);
-      }
-      for (int i = 1; i < argc; i++) {
-        dart_options.AddArgument(argv[i]);
-      }
-
-      int env_argc = 0;
-      char** env_argv = Options::GetEnvArguments(argv[0], &env_argc);
-      if (env_argv != nullptr) {
-        // Discard Dart options produced while parsing DART_VM_OPTIONS.
-        CommandLineOptions tmp_options(env_argc + EXTRA_VM_ARGUMENTS);
-        vm_options.EnsureCapacity(env_argc + EXTRA_VM_ARGUMENTS);
-        parse_arguments(env_argc, env_argv, &vm_options, &tmp_options,
-                        /*parsing_dart_vm_options=*/true);
-      }
-    };
-
-    app_snapshot = Snapshot::TryReadAppendedAppSnapshot(executable_path);
-    if (app_snapshot != nullptr) {
-      script_name = argv[0];
-      prepare_app_snapshot();
-    }
-
-  }
-
-  // Parse command line arguments.
-  if (app_snapshot == nullptr && script_name == nullptr) {
-    parse_arguments(argc, argv, &vm_options, &dart_options,
-                    /*parsing_dart_vm_options=*/false);
-  }
-
-  Loader::InitOnce();
-
-  auto try_load_snapshots_lambda = [&](void) -> void {
-    if (app_snapshot == nullptr) {
-      // For testing purposes we add a flag to debug-mode to use the
-      // in-memory ELF loader.
-      const bool force_load_from_memory =
-          false DEBUG_ONLY(|| Options::force_load_from_memory());
-      app_snapshot =
-          Snapshot::TryReadAppSnapshot(script_name, force_load_from_memory);
-    }
-    if (app_snapshot != nullptr && app_snapshot->IsJITorAOT()) {
-      if (app_snapshot->IsAOT() && !Dart_IsPrecompiledRuntime()) {
-        Syslog::PrintErr(
-            "%s is an AOT snapshot and should be run with 'dartaotruntime'\n",
-            script_name);
-        Platform::Exit(kErrorExitCode);
-      }
-      if (app_snapshot->IsJIT() && Dart_IsPrecompiledRuntime()) {
-        Syslog::PrintErr(
-            "%s is a JIT snapshot, it cannot be run with 'dartaotruntime'\n",
-            script_name);
-        Platform::Exit(kErrorExitCode);
-      }
-      vm_run_app_snapshot = true;
-      app_snapshot->SetBuffers(&app_snapshot_data, &app_snapshot_text);
-    } else if (app_snapshot == nullptr && Dart_IsPrecompiledRuntime()) {
-      Syslog::PrintErr(
-          "%s is not an AOT snapshot,"
-          " it cannot be run with 'dartaotruntime'\n",
-          script_name);
-      Platform::Exit(kErrorExitCode);
-    }
-  };
-
-  // At this point, script_name now points to a script or a valid file path
-  // was provided as the first non-flag argument.
-  if (script_name != nullptr) {
-    if (!CheckForInvalidPath(script_name)) {
-      Platform::Exit(0);
-    }
-    try_load_snapshots_lambda();
-  }
-
   vm_options.AddArgument("--precompilation");
-  char* error = nullptr;
   if (!dart::embedder::InitOnce(&error)) {
     Syslog::PrintErr("Standalone embedder initialization failed: %s\n", error);
     free(error);
-    Platform::Exit(kErrorExitCode);
+    delete app_snapshot;
+    app_snapshot_data = nullptr;
+    app_snapshot_text = nullptr;
+    return kErrorExitCode;
   }
 
   error = Dart_SetVMFlags(vm_options.count(), vm_options.arguments());
   if (error != nullptr) {
     Syslog::PrintErr("Setting VM flags failed: %s\n", error);
     free(error);
-    Platform::Exit(kErrorExitCode);
+    dart::embedder::Cleanup();
+    delete app_snapshot;
+    app_snapshot_data = nullptr;
+    app_snapshot_text = nullptr;
+    return kErrorExitCode;
   }
 
   // Initialize the Dart VM.
@@ -693,30 +568,26 @@ void RunCommandLine(int argc, char** argv) {
     dart::embedder::Cleanup();
     Syslog::PrintErr("VM initialization failed: %s\n", error);
     free(error);
-    Platform::Exit(kErrorExitCode);
+    delete app_snapshot;
+    app_snapshot_data = nullptr;
+    app_snapshot_text = nullptr;
+    return kErrorExitCode;
   }
 
-  bool should_run_user_program = true;
-
-  if (should_run_user_program) {
-    if (asset_resolution_base.get() == nullptr) {
-      asset_resolution_base = ResolveSymlinks(script_name, &error);
-      if (error != nullptr) {
-        Syslog::PrintErr("%s", error);
-        free(error);
-        delete app_snapshot;
-        Platform::Exit(kErrorExitCode);
-      }
-    }
-    // Run the main isolate until we aren't told to restart.
-    RunMainIsolate(script_name, asset_resolution_base.get(),
-                   package_config_override, &dart_options);
-  }
+  char runtime_name[] = "dartaotruntimelib";
+  char* runtime_argv[] = {runtime_name};
+  Platform::SetExecutableArguments(1, runtime_argv);
+  CommandLineOptions dart_options(1);
+  int exit_code =
+      RunMainIsolate(script_name, asset_resolution_base.get(), &dart_options);
 
   error = Dart_Cleanup();
   if (error != nullptr) {
     Syslog::PrintErr("VM cleanup failed: %s\n", error);
     free(error);
+    if (exit_code == 0) {
+      exit_code = kErrorExitCode;
+    }
   }
 
   // Terminate process exit-code handler.
@@ -728,29 +599,15 @@ void RunCommandLine(int argc, char** argv) {
   delete app_snapshot;
   asset_resolution_base.reset();
 
-  // Free copied argument strings if converted.
-  if (argv_converted) {
-    for (int i = 0; i < argc; i++) {
-      free(argv[i]);
-    }
-  }
-
   // Free environment if any.
   Options::Cleanup();
 
-  Platform::Exit(global_exit_code);
+  return exit_code == 0 ? global_exit_code : exit_code;
 }
 
 }  // namespace bin
 }  // namespace dart
 
 DART_EXPORT int DartAotRuntimeRun(const char* snapshot_path) {
-  if (snapshot_path == nullptr || snapshot_path[0] == '\0') {
-    dart::Syslog::PrintErr("A non-empty AOT snapshot path is required\n");
-    return dart::bin::kErrorExitCode;
-  }
-  char runtime_name[] = "dartaotruntimelib";
-  char* argv[] = {runtime_name, dart::Utils::StrDup(snapshot_path)};
-  dart::bin::RunCommandLine(2, argv);
-  return 0;
+  return dart::bin::RunSnapshot(snapshot_path);
 }
