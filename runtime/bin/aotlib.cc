@@ -2,6 +2,8 @@
 // for details. All rights reserved. Use of this source code is governed by a
 // BSD-style license that can be found in the LICENSE file.
 
+#include <atomic>
+#include <mutex>
 #include <stdlib.h>
 #include <string.h>
 
@@ -44,6 +46,21 @@ const uint8_t* core_snapshot_text =
 static const uint8_t* app_snapshot_data = nullptr;
 static const uint8_t* app_snapshot_text = nullptr;
 static Dart_Isolate main_isolate = nullptr;
+static Dart_PersistentHandle isolate_library = nullptr;
+static Dart_PersistentHandle drain_microtasks_function = nullptr;
+static std::atomic<intptr_t> pending_messages{0};
+static std::mutex runtime_api_mutex;
+static AppSnapshot* active_app_snapshot = nullptr;
+static CStringUniquePtr active_asset_resolution_base;
+static bool vm_initialized = false;
+static bool run_attempted = false;
+static bool runtime_shutdown = false;
+static char runtime_name[] = "dartaotruntimelib";
+static char* runtime_argv[] = {runtime_name};
+
+static void OnMessageNotify(Dart_Isolate /*isolate*/) {
+  pending_messages.fetch_add(1, std::memory_order_relaxed);
+}
 
 DART_EXPORT void THISISATEST() {
   return;
@@ -380,9 +397,9 @@ static void DeleteIsolateGroupData(void* callback_data) {
   delete isolate_group_data;
 }
 
-int RunMainIsolate(const char* script_name,
-                   const char* asset_resolution_base,
-                   CommandLineOptions* dart_options) {
+int StartMainIsolate(const char* script_name,
+                     const char* asset_resolution_base,
+                     CommandLineOptions* dart_options) {
   // Call CreateIsolateGroupAndSetup which creates an isolate and loads up
   // the specified application script.
   char* error = nullptr;
@@ -440,37 +457,59 @@ int RunMainIsolate(const char* script_name,
       return kErrorExitCode;
     }
 
+    Dart_SetMessageNotifyCallback(OnMessageNotify);
+    Dart_Handle isolate_lib =
+        Dart_LookupLibrary(Dart_NewStringFromCString("dart:isolate"));
+    if (Dart_IsError(isolate_lib)) {
+      Syslog::PrintErr("%s\n", Dart_GetError(isolate_lib));
+      return kErrorExitCode;
+    }
+
+    Dart_PersistentHandle persistent_isolate_lib =
+        Dart_NewPersistentHandle(isolate_lib);
+    Dart_Handle drain_function_name =
+        Dart_NewStringFromCString("_runPendingImmediateCallback");
+    if (Dart_IsError(drain_function_name)) {
+      Syslog::PrintErr("%s\n", Dart_GetError(drain_function_name));
+      Dart_DeletePersistentHandle(persistent_isolate_lib);
+      return kErrorExitCode;
+    }
+    Dart_PersistentHandle persistent_drain_function =
+        Dart_NewPersistentHandle(drain_function_name);
+
     const intptr_t kNumIsolateArgs = 2;
     Dart_Handle isolate_args[kNumIsolateArgs];
     isolate_args[0] = main_closure;
     isolate_args[1] = dart_options->CreateRuntimeOptions();
 
-    Dart_Handle isolate_lib =
-        Dart_LookupLibrary(Dart_NewStringFromCString("dart:isolate"));
     Dart_Handle result =
-        Dart_Invoke(isolate_lib, Dart_NewStringFromCString("_startMainIsolate"),
+        Dart_Invoke(isolate_lib,
+                    Dart_NewStringFromCString("_startMainIsolate"),
                     kNumIsolateArgs, isolate_args);
     if (Dart_IsError(result)) {
       Syslog::PrintErr("%s\n", Dart_GetError(result));
+      Dart_DeletePersistentHandle(persistent_isolate_lib);
+      Dart_DeletePersistentHandle(persistent_drain_function);
       return Dart_IsCompilationError(result) ? kCompilationErrorExitCode
                                               : kErrorExitCode;
     }
 
-    result = Dart_RunLoop();
-    if (Dart_IsError(result)) {
-      Syslog::PrintErr("%s\n", Dart_GetError(result));
-      return Dart_IsCompilationError(result) ? kCompilationErrorExitCode
-                                              : kErrorExitCode;
-    }
+    isolate_library = persistent_isolate_lib;
+    drain_microtasks_function = persistent_drain_function;
     return 0;
   };
   exit_code = run_isolate();
 
   Dart_ExitScope();
 
-  // Shutdown the isolate.
-  Dart_ShutdownIsolate();
-  main_isolate = nullptr;
+  if (exit_code == 0) {
+    Dart_ExitIsolate();
+  } else {
+    Dart_SetMessageNotifyCallback(nullptr);
+    Dart_ShutdownIsolate();
+    main_isolate = nullptr;
+    pending_messages.store(0, std::memory_order_relaxed);
+  }
   return exit_code;
 }
 
@@ -488,7 +527,56 @@ static bool CheckForInvalidPath(const char* path) {
   return true;
 }
 
-int RunSnapshot(const char* snapshot_path) {
+static void ClearSnapshotState() {
+  delete active_app_snapshot;
+  active_app_snapshot = nullptr;
+  active_asset_resolution_base.reset();
+  app_snapshot_data = nullptr;
+  app_snapshot_text = nullptr;
+}
+
+static int ShutdownRuntime() {
+  if (main_isolate != nullptr) {
+    Dart_EnterIsolate(main_isolate);
+    Dart_EnterScope();
+    Dart_SetMessageNotifyCallback(nullptr);
+    Dart_DeletePersistentHandle(isolate_library);
+    Dart_DeletePersistentHandle(drain_microtasks_function);
+    isolate_library = nullptr;
+    drain_microtasks_function = nullptr;
+    Dart_ExitScope();
+    Dart_ShutdownIsolate();
+    main_isolate = nullptr;
+  }
+  pending_messages.store(0, std::memory_order_relaxed);
+
+  int exit_code = 0;
+  if (vm_initialized) {
+    char* error = Dart_Cleanup();
+    vm_initialized = false;
+    if (error != nullptr) {
+      Syslog::PrintErr("VM cleanup failed: %s\n", error);
+      free(error);
+      exit_code = kErrorExitCode;
+    }
+    Process::TerminateExitCodeHandler();
+    if (exit_code == 0) {
+      exit_code = Process::GlobalExitCode();
+    }
+  }
+
+  dart::embedder::Cleanup();
+  Options::Cleanup();
+  ClearSnapshotState();
+  runtime_shutdown = true;
+  return exit_code;
+}
+
+static int RunSnapshot(const char* snapshot_path) {
+  if (run_attempted || vm_initialized || runtime_shutdown) {
+    Syslog::PrintErr("The AOT runtime is already running or shut down\n");
+    return kErrorExitCode;
+  }
   if (snapshot_path == nullptr || snapshot_path[0] == '\0') {
     Syslog::PrintErr("A non-empty AOT snapshot path is required\n");
     return kErrorExitCode;
@@ -498,24 +586,24 @@ int RunSnapshot(const char* snapshot_path) {
   }
 
   const char* script_name = snapshot_path;
-  CStringUniquePtr asset_resolution_base;
-  AppSnapshot* app_snapshot = nullptr;
   Loader::InitOnce();
-  app_snapshot = Snapshot::TryReadAppSnapshot(
+  active_app_snapshot = Snapshot::TryReadAppSnapshot(
       snapshot_path, /*force_load_from_memory=*/false);
-  if (app_snapshot == nullptr || !app_snapshot->IsAOT()) {
+  if (active_app_snapshot == nullptr || !active_app_snapshot->IsAOT()) {
     Syslog::PrintErr("'%s' is not a valid AOT snapshot\n", snapshot_path);
-    delete app_snapshot;
+    ClearSnapshotState();
     return kErrorExitCode;
   }
-  app_snapshot->SetBuffers(&app_snapshot_data, &app_snapshot_text);
+  run_attempted = true;
+  active_app_snapshot->SetBuffers(&app_snapshot_data, &app_snapshot_text);
 
   char* error = nullptr;
-  asset_resolution_base = FindAssetResolutionBase(snapshot_path, &error);
+  active_asset_resolution_base =
+      FindAssetResolutionBase(snapshot_path, &error);
   if (error != nullptr) {
     Syslog::PrintErr("%s", error);
     free(error);
-    delete app_snapshot;
+    ClearSnapshotState();
     return kErrorExitCode;
   }
 
@@ -530,20 +618,18 @@ int RunSnapshot(const char* snapshot_path) {
   if (!dart::embedder::InitOnce(&error)) {
     Syslog::PrintErr("Standalone embedder initialization failed: %s\n", error);
     free(error);
-    delete app_snapshot;
-    app_snapshot_data = nullptr;
-    app_snapshot_text = nullptr;
+    ClearSnapshotState();
     return kErrorExitCode;
   }
 
+  Process::SetGlobalExitCode(0);
   error = Dart_SetVMFlags(vm_options.count(), vm_options.arguments());
   if (error != nullptr) {
     Syslog::PrintErr("Setting VM flags failed: %s\n", error);
     free(error);
     dart::embedder::Cleanup();
-    delete app_snapshot;
-    app_snapshot_data = nullptr;
-    app_snapshot_text = nullptr;
+    Options::Cleanup();
+    ClearSnapshotState();
     return kErrorExitCode;
   }
 
@@ -568,46 +654,79 @@ int RunSnapshot(const char* snapshot_path) {
     dart::embedder::Cleanup();
     Syslog::PrintErr("VM initialization failed: %s\n", error);
     free(error);
-    delete app_snapshot;
-    app_snapshot_data = nullptr;
-    app_snapshot_text = nullptr;
+    Options::Cleanup();
+    ClearSnapshotState();
+    return kErrorExitCode;
+  }
+  vm_initialized = true;
+
+  Platform::SetExecutableArguments(1, runtime_argv);
+  CommandLineOptions dart_options(1);
+  const int exit_code = StartMainIsolate(
+      script_name, active_asset_resolution_base.get(), &dart_options);
+  if (exit_code != 0) {
+    ShutdownRuntime();
+    return exit_code;
+  }
+  return 0;
+}
+
+static int PumpMessages() {
+  if (main_isolate == nullptr) {
+    Syslog::PrintErr("The AOT runtime has not started\n");
     return kErrorExitCode;
   }
 
-  char runtime_name[] = "dartaotruntimelib";
-  char* runtime_argv[] = {runtime_name};
-  Platform::SetExecutableArguments(1, runtime_argv);
-  CommandLineOptions dart_options(1);
-  int exit_code =
-      RunMainIsolate(script_name, asset_resolution_base.get(), &dart_options);
+  const intptr_t messages_to_process =
+      pending_messages.exchange(0, std::memory_order_acq_rel);
+  Dart_EnterIsolate(main_isolate);
+  Dart_EnterScope();
 
-  error = Dart_Cleanup();
-  if (error != nullptr) {
-    Syslog::PrintErr("VM cleanup failed: %s\n", error);
-    free(error);
-    if (exit_code == 0) {
+  int exit_code = 0;
+  Dart_Handle result = Dart_Invoke(
+      Dart_HandleFromPersistent(isolate_library),
+      Dart_HandleFromPersistent(drain_microtasks_function), 0, nullptr);
+  if (Dart_IsError(result)) {
+    Syslog::PrintErr("Failed to run pending microtasks: %s\n",
+                     Dart_GetError(result));
+    exit_code = kErrorExitCode;
+  }
+
+  for (intptr_t i = 0; i < messages_to_process; i++) {
+    result = Dart_HandleMessage();
+    if (Dart_IsError(result)) {
+      Syslog::PrintErr("Failed to handle isolate message: %s\n",
+                       Dart_GetError(result));
       exit_code = kErrorExitCode;
     }
   }
 
-  // Terminate process exit-code handler.
-  Process::TerminateExitCodeHandler();
-
-  const intptr_t global_exit_code = Process::GlobalExitCode();
-  dart::embedder::Cleanup();
-
-  delete app_snapshot;
-  asset_resolution_base.reset();
-
-  // Free environment if any.
-  Options::Cleanup();
-
-  return exit_code == 0 ? global_exit_code : exit_code;
+  Dart_ExitScope();
+  Dart_ExitIsolate();
+  return exit_code;
 }
 
 }  // namespace bin
 }  // namespace dart
 
 DART_EXPORT int DartAotRuntimeRun(const char* snapshot_path) {
+  std::lock_guard<std::mutex> lock(dart::bin::runtime_api_mutex);
   return dart::bin::RunSnapshot(snapshot_path);
+}
+
+DART_EXPORT int DartAotRuntimePumpMessages(void) {
+  std::lock_guard<std::mutex> lock(dart::bin::runtime_api_mutex);
+  return dart::bin::PumpMessages();
+}
+
+DART_EXPORT int DartAotRuntimeShutdown(void) {
+  std::lock_guard<std::mutex> lock(dart::bin::runtime_api_mutex);
+  if (dart::bin::runtime_shutdown) {
+    return 0;
+  }
+  if (!dart::bin::vm_initialized) {
+    dart::Syslog::PrintErr("The AOT runtime is not initialized\n");
+    return dart::bin::kErrorExitCode;
+  }
+  return dart::bin::ShutdownRuntime();
 }
